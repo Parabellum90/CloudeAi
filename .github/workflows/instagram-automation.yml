@@ -1,0 +1,196 @@
+name: Instagram Content Automation
+
+on:
+  schedule:
+    # Pubblica ogni giorno alle 10:00 UTC (12:00 ora italiana)
+    - cron: "0 10 * * *"
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: "Argomento del post (opzionale)"
+        required: false
+        default: ""
+      image_url:
+        description: "URL immagine da pubblicare (opzionale, usa immagine di default se vuoto)"
+        required: false
+        default: ""
+
+jobs:
+  generate-and-post:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate Instagram content with Claude
+        id: generate_content
+        uses: ./
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            Sei un esperto di social media marketing per Instagram.
+            ${{ github.event.inputs.topic != '' && format('Argomento richiesto: {0}', github.event.inputs.topic) || 'Scegli un argomento trending e accattivante.' }}
+
+            Genera contenuto per un post Instagram professionale e virale.
+
+            IMPORTANTE: Rispondi SOLO con un JSON valido nel seguente formato esatto, senza testo aggiuntivo:
+            {
+              "caption": "testo della caption (max 2200 caratteri, emoji incluse, coinvolgente)",
+              "hashtags": "#hashtag1 #hashtag2 ... (30 hashtag rilevanti e trending)",
+              "image_prompt": "descrizione dettagliata in inglese dell'immagine ideale per questo post"
+            }
+          claude_args: "--max-turns 1"
+
+      - name: Parse generated content
+        id: parse_content
+        shell: bash
+        run: |
+          EXECUTION_FILE="${{ steps.generate_content.outputs.execution_file }}"
+          echo "Reading execution file: $EXECUTION_FILE"
+
+          # Extract the last assistant message text from the execution log
+          RAW=$(cat "$EXECUTION_FILE" | \
+            python3 -c "
+          import sys, json
+          lines = sys.stdin.readlines()
+          for line in reversed(lines):
+              try:
+                  obj = json.loads(line.strip())
+                  if obj.get('type') == 'assistant':
+                      for block in obj.get('message', {}).get('content', []):
+                          if block.get('type') == 'text':
+                              print(block['text'])
+                              sys.exit(0)
+              except:
+                  pass
+          " 2>/dev/null || echo '{}')
+
+          echo "Raw content: $RAW"
+
+          # Parse JSON fields
+          CAPTION=$(echo "$RAW" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('caption','Contenuto straordinario!'))" 2>/dev/null || echo "Contenuto straordinario!")
+          HASHTAGS=$(echo "$RAW" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('hashtags','#instagram #viral #trending'))" 2>/dev/null || echo "#instagram #viral #trending")
+          IMAGE_PROMPT=$(echo "$RAW" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('image_prompt','A vibrant professional photo'))" 2>/dev/null || echo "A vibrant professional photo")
+
+          FULL_CAPTION="${CAPTION}
+
+          ${HASHTAGS}"
+
+          # Save to env
+          {
+            echo "FULL_CAPTION<<EOF"
+            echo "$FULL_CAPTION"
+            echo "EOF"
+          } >> "$GITHUB_ENV"
+
+          echo "image_prompt=$IMAGE_PROMPT" >> "$GITHUB_OUTPUT"
+          echo "Content parsed successfully"
+
+      - name: Fetch or use provided image
+        id: get_image
+        shell: bash
+        env:
+          MANUAL_IMAGE_URL: ${{ github.event.inputs.image_url }}
+          UNSPLASH_ACCESS_KEY: ${{ secrets.UNSPLASH_ACCESS_KEY }}
+        run: |
+          if [ -n "$MANUAL_IMAGE_URL" ]; then
+            echo "image_url=$MANUAL_IMAGE_URL" >> "$GITHUB_OUTPUT"
+            echo "Using manually provided image: $MANUAL_IMAGE_URL"
+          elif [ -n "$UNSPLASH_ACCESS_KEY" ]; then
+            # Search Unsplash for a relevant image
+            QUERY=$(echo "${{ steps.parse_content.outputs.image_prompt }}" | head -c 100 | tr ' ' '+')
+            RESPONSE=$(curl -s "https://api.unsplash.com/photos/random?query=${QUERY}&orientation=squarish&client_id=${UNSPLASH_ACCESS_KEY}")
+            IMG_URL=$(echo "$RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['urls']['regular'])" 2>/dev/null)
+            if [ -n "$IMG_URL" ]; then
+              echo "image_url=$IMG_URL" >> "$GITHUB_OUTPUT"
+              echo "Using Unsplash image: $IMG_URL"
+            else
+              echo "image_url=https://images.unsplash.com/photo-1611162617474-5b21e879e113?w=1080" >> "$GITHUB_OUTPUT"
+              echo "Using fallback image"
+            fi
+          else
+            # Default fallback image (abstract/generic)
+            echo "image_url=https://images.unsplash.com/photo-1611162617474-5b21e879e113?w=1080" >> "$GITHUB_OUTPUT"
+            echo "Using default fallback image"
+          fi
+
+      - name: Publish to Instagram
+        id: publish
+        shell: bash
+        env:
+          IG_USER_ID: ${{ secrets.INSTAGRAM_BUSINESS_ACCOUNT_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.INSTAGRAM_ACCESS_TOKEN }}
+          IMAGE_URL: ${{ steps.get_image.outputs.image_url }}
+        run: |
+          echo "=== Publishing to Instagram ==="
+          echo "Image URL: $IMAGE_URL"
+          echo "Caption preview: ${FULL_CAPTION:0:100}..."
+
+          # Step 1: Create media container
+          echo "Creating media container..."
+          CONTAINER_RESPONSE=$(curl -s -X POST \
+            "https://graph.facebook.com/v21.0/${IG_USER_ID}/media" \
+            -F "image_url=${IMAGE_URL}" \
+            --data-urlencode "caption=${FULL_CAPTION}" \
+            -F "access_token=${IG_ACCESS_TOKEN}")
+
+          echo "Container response: $CONTAINER_RESPONSE"
+
+          CREATION_ID=$(echo "$CONTAINER_RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('id',''))" 2>/dev/null)
+
+          if [ -z "$CREATION_ID" ]; then
+            echo "ERROR: Failed to create media container"
+            echo "$CONTAINER_RESPONSE"
+            exit 1
+          fi
+
+          echo "Container created with ID: $CREATION_ID"
+
+          # Wait for container to be ready
+          echo "Waiting for container to be ready..."
+          sleep 5
+
+          # Check container status
+          for i in 1 2 3 4 5; do
+            STATUS_RESPONSE=$(curl -s \
+              "https://graph.facebook.com/v21.0/${CREATION_ID}?fields=status_code&access_token=${IG_ACCESS_TOKEN}")
+            STATUS=$(echo "$STATUS_RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('status_code',''))" 2>/dev/null)
+            echo "Container status (attempt $i): $STATUS"
+            if [ "$STATUS" = "FINISHED" ]; then
+              break
+            fi
+            sleep 10
+          done
+
+          # Step 2: Publish the container
+          echo "Publishing media..."
+          PUBLISH_RESPONSE=$(curl -s -X POST \
+            "https://graph.facebook.com/v21.0/${IG_USER_ID}/media_publish" \
+            -F "creation_id=${CREATION_ID}" \
+            -F "access_token=${IG_ACCESS_TOKEN}")
+
+          echo "Publish response: $PUBLISH_RESPONSE"
+
+          MEDIA_ID=$(echo "$PUBLISH_RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('id',''))" 2>/dev/null)
+
+          if [ -z "$MEDIA_ID" ]; then
+            echo "ERROR: Failed to publish media"
+            echo "$PUBLISH_RESPONSE"
+            exit 1
+          fi
+
+          echo "SUCCESS: Post published with Media ID: $MEDIA_ID"
+          echo "media_id=$MEDIA_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Log success summary
+        shell: bash
+        run: |
+          echo "========================================"
+          echo "  Instagram Post Published Successfully!"
+          echo "========================================"
+          echo "Media ID: ${{ steps.publish.outputs.media_id }}"
+          echo "Caption preview:"
+          echo "${FULL_CAPTION:0:200}..."
