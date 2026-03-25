@@ -7,11 +7,14 @@
     "format:check": "prettier --check .",
     "install-hooks": "bun run scripts/install-hooks.sh",
     "test": "bun test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "linkedin:analyze": "bun run src/linkedin-agent/linkedin-agent.ts analyze",
+    "linkedin:monitor": "bun run src/linkedin-agent/linkedin-agent.ts monitor"
   },
   "dependencies": {
     "@actions/core": "^1.10.1",
     "@anthropic-ai/claude-agent-sdk": "^0.2.73",
+    "@anthropic-ai/sdk": "^0.80.0",
     "shell-quote": "^1.8.3"
   },
   "devDependencies": {
